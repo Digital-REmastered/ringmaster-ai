@@ -1,0 +1,516 @@
+# ============================================================
+# 🎪 RINGMASTER AI – CAINE‑STYLE ADVENTURES + VERSIONED BACKUPS
+# - 37 animations, word library, Caine‑style adventures
+# - Files auto‑save every 10 ticks and auto‑recover from corruption
+# - Light memory usage: small replay buffers, minimal state dict
+# ============================================================
+
+import os, json
+from dataclasses import dataclass, field
+from typing import Dict, Optional, List, Literal
+import math, time, uuid, random
+from collections import deque
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from flask import Flask, request, jsonify
+
+# ============================================================
+# 🚀 DEVICE
+# ============================================================
+
+DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
+
+# ============================================================
+# 🎮 ANIMATION ACTIONS
+# ============================================================
+
+ACTIONS = [
+    "idle",
+    "idle_shift_weight",
+    "idle_look_around",
+    "gesture_wide",
+    "gesture_small",
+    "gesture_point",
+    "gesture_sweep_up",
+    "gesture_sweep_down",
+    "spin",
+    "spin_slow",
+    "spin_fast",
+    "bow",
+    "bow_small",
+    "step_back",
+    "step_forward",
+    "step_left",
+    "step_right",
+    "reach_out",
+    "reach_both_hands",
+    "reach_up",
+    "reach_down",
+    "clutch_chest",
+    "hand_to_chin",
+    "hand_to_face",
+    "shrug",
+    "nod",
+    "shake_head",
+    "laugh_body",
+    "flinch",
+    "jump_small",
+    "jump_excited",
+    "kneel_down",
+    "stand_up_fast",
+    "wave_one_hand",
+    "wave_both_hands",
+    "pace_small_circle",
+    "lean_on_cane"
+]
+
+# ============================================================
+# 🌍 WORLD‑EDIT ACTIONS
+# ============================================================
+
+WorldOpType = Literal[
+    "NO_OP",
+    "CREATE_PROP",
+    "MOVE_PROP",
+    "RESIZE_PROP",
+    "CHANGE_TEXTURE"
+]
+
+WORLD_OPS: List[WorldOpType] = [
+    "NO_OP",
+    "CREATE_PROP",
+    "MOVE_PROP",
+    "RESIZE_PROP",
+    "CHANGE_TEXTURE"
+]
+
+PROP_TEMPLATES = [
+    "cube_small",
+    "cube_large",
+    "pillar",
+    "arch",
+    "panel",
+    "sphere_orb"
+]
+
+TEXTURE_TAGS = [
+    "metal_brushed",
+    "wood_worn",
+    "neon_grid",
+    "fabric_soft",
+    "stone_rough",
+    "glass_tinted"
+]
+
+# ============================================================
+# 🎢 ADVENTURE TYPES (Caine‑style)
+# ============================================================
+
+ADVENTURE_TYPES = [
+    "NO_ADVENTURE",
+    "GLOINK_HUNT",
+    "LOST_CASTLE",
+    "GRAVITY_PARKOUR",
+    "MAZE_OF_LIGHTS",
+    "BALLOON_SKY_RIDE",
+    "CLOCKWORK_FACTORY",
+    "MIRROR_LABYRINTH",
+    "TRAIN_OF_THOUGHT",
+    "FLOATING_ISLANDS",
+    "GIANT_BOARDGAME",
+    "CANDY_METROPOLIS"
+]
+NUM_ADVENTURES = len(ADVENTURE_TYPES)
+
+# ============================================================
+# 🎤 WORD LIBRARY
+# ============================================================
+
+WORD_OPENERS_CALM = [
+    "softly now", "easy now", "breathe with me",
+    "the lights are gentle", "the ring is quiet"
+]
+
+WORD_OPENERS_EXCITED = [
+    "look at this", "watch closely", "ready for more",
+    "the ring is alive", "here we go"
+]
+
+WORD_EMO_JOY = ["bright", "sparkling", "glowing", "alive", "warm", "golden"]
+WORD_EMO_ANXIETY = ["careful", "steady", "slow", "it’s okay", "stay near"]
+WORD_EMO_CURIOSITY = ["strange", "mysterious", "hidden", "secret", "new"]
+WORD_EMO_AFFECTION = ["stay", "close", "with me", "don’t leave", "together"]
+
+WORD_ACTIONS = ["spin", "stack", "build", "balance", "float", "chase", "circle"]
+WORD_SHAPES = ["cubes", "globes", "pyramids", "rings", "stairs", "lanterns"]
+WORD_ENDINGS = ["don’t go", "watch this", "stay with me", "just a bit longer"]
+
+# ============================================================
+# 🔧 ANIMATION CONTROL CHANNELS
+# ============================================================
+
+ANIM_CONTROL_CHANNELS = [
+    "upper_body_energy",
+    "lower_body_energy",
+    "spin_intensity",
+    "reach_amount",
+    "lean_forward",
+    "head_tilt",
+    "gesture_width"
+]
+NUM_ANIM_CONTROLS = len(ANIM_CONTROL_CHANNELS)
+
+# ============================================================
+# 🧠 EMOTION / MEMORY
+# ============================================================
+
+@dataclass
+class EmotionState:
+    joy: float = 0.0
+    anxiety: float = 0.0
+    curiosity: float = 0.0
+    affection: float = 0.0
+
+    def clamp(self):
+        for k in self.__dict__:
+            setattr(self, k, max(-1.0, min(1.0, getattr(self, k))))
+
+@dataclass
+class SensoryState:
+    sight: str
+    sound: str
+    feelings: float
+    body_move: str
+    arm_move: str
+
+@dataclass
+class MemoryNeuron:
+    id: str
+    sight: str
+    sound: str
+    emotions: EmotionState
+    body_move: str
+    arm_move: str
+    timestamp: float
+    action: str = "idle"
+    links: Dict[str, float] = field(default_factory=dict)
+
+class LongTermMemory:
+    def __init__(self):
+        # Keep memory size bounded (light RAM usage)
+        self.neurons: Dict[str, MemoryNeuron] = {}
+
+    def create(self, s: SensoryState):
+        # Keep LTM small by limiting total neurons and links per neuron
+        while len(self.neurons) > 500:  # arbitrary soft limit
+            old_id = next(iter(self.neurons))
+            del self.neurons[old_id]
+
+        nid = str(uuid.uuid4())
+        n = MemoryNeuron(
+            nid,
+            s.sight,
+            s.sound,
+            EmotionState(s.feelings, 0.0, 0.2, 0.1),
+            s.body_move,
+            s.arm_move,
+            time.time()
+        )
+        self.neurons[nid] = n
+        return n
+
+    def best_match(self, s: SensoryState):
+        best, best_score = None, -999.0
+        for n in self.neurons.values():
+            score = 0.0
+            if s.sight == n.sight:
+                score += 1.0
+            if s.sound == n.sound:
+                score += 1.0
+            score += 1.0 - abs(s.feelings - n.emotions.joy)
+            if score > best_score:
+                best_score = score
+                best = n
+        return best
+
+    def link(self, a: MemoryNeuron, b: MemoryNeuron):
+        # Limit number of memory links per node
+        if len(a.links) < 10:  # avoid huge graphs
+            a.links[b.id] = a.links.get(b.id, 0.0) + 1.0
+            if len(b.links) < 10:
+                b.links[a.id] = b.links.get(a.id, 0.0) + 0.5
+
+# ============================================================
+# 🧠 BRAIN (EMOTION + ANIM + WORLD + ANIM CONTROL + ADVENTURE)
+# ============================================================
+
+class RingmasterBrain(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.shared = nn.Sequential(
+            nn.Linear(5, 128),
+            nn.GELU(),
+            nn.Linear(128, 128),
+            nn.LayerNorm(128),
+            nn.GELU()
+        )
+        self.emotion_head = nn.Linear(128, 4)
+        self.action_head = nn.Linear(128, len(ACTIONS))
+        self.world_head = nn.Linear(128, len(WORLD_OPS))
+        self.anim_ctrl_head = nn.Linear(128, NUM_ANIM_CONTROLS)
+        self.adventure_head = nn.Linear(128, NUM_ADVENTURES)
+
+    def forward(self, x):
+        h = self.shared(x)
+        emotions = torch.tanh(self.emotion_head(h))
+        action_probs = F.softmax(self.action_head(h), dim=-1)
+        world_probs = F.softmax(self.world_head(h), dim=-1)
+        anim_ctrl_raw = torch.tanh(self.anim_ctrl_head(h))
+        adventure_probs = F.softmax(self.adventure_head(h), dim=-1)
+        return emotions, action_probs, world_probs, anim_ctrl_raw, adventure_probs
+
+# ============================================================
+# 🔢 ENCODING
+# ============================================================
+
+def encode_sensory_tensor(s: SensoryState):
+    vals = torch.tensor([
+        abs(hash(s.sight)) % 997 / 997.0,
+        abs(hash(s.sound)) % 997 / 997.0,
+        float(s.feelings),
+        abs(hash(s.body_move)) % 997 / 997.0,
+        abs(hash(s.arm_move)) % 997 / 997.0
+    ], dtype=torch.float32, device=DEVICE)
+    return vals.unsqueeze(0)
+
+# ============================================================
+# 🎪 MAIN AI – CHECKPOINTED + LIGHT MEMORY
+# ============================================================
+
+CHECKPOINT_DIR = "checkpoints"
+MAX_CHECKPOINTS = 5
+TICKS_PER_SAVE = 10
+
+class ComfortRingmasterAI:
+    def __init__(self):
+        self.ltm = LongTermMemory()
+        self.current: Optional[MemoryNeuron] = None
+
+        # Light optimizer: slower learning but smaller optimizer state
+        self.brain = RingmasterBrain().to(DEVICE)
+        self.optimizer = torch.optim.AdamW(
+            self.brain.parameters(), lr=2e-4, weight_decay=1e-3
+        )
+        self.lr_sched = torch.optim.lr_scheduler.CosineAnnealingLR(
+            self.optimizer, T_max=500
+        )
+
+        # Small replay buffer to save RAM
+        self.memory = deque(maxlen=256)   # was 1024
+        self.last_x = None
+        self.last_action_idx = None
+        self.last_world_idx = None
+        self.last_adventure_idx = None
+
+        self.smoothing = 0.25
+        self.current_adventure_id: Optional[str] = None
+        self.tick_count = 0
+
+        # Create checkpoint dir ahead of time
+        os.makedirs(CHECKPOINT_DIR, exist_ok=True)
+
+        # Try to restore from last valid checkpoint
+        self.safe_load_latest_checkpoint()
+
+    # ---- CHECKPOINT UTILS ----
+
+    def _checkpoint_paths(self):
+        files = [f for f in os.listdir(CHECKPOINT_DIR) if f.endswith(".pt")]
+        files.sort(reverse=True)
+        return [os.path.join(CHECKPOINT_DIR, f) for f in files]
+
+    def save_checkpoint(self):
+        ts = int(time.time())
+        path = os.path.join(CHECKPOINT_DIR, f"ringmaster_{ts}.pt")
+
+        # Keep state small:
+        #  - only model weights, not full optimizer / lr_sched
+        state = {
+            "brain": self.brain.state_dict(),
+            "ltm": self._serialize_ltm(),
+            "current_id": self.current.id if self.current else None,
+        }
+        torch.save(state, path)
+
+        # Keep only latest MAX_CHECKPOINTS versions
+        paths = self._checkpoint_paths()
+        for old in paths[MAX_CHECKPOINTS:]:
+            try:
+                os.remove(old)
+            except OSError:
+                pass
+
+    def safe_load_latest_checkpoint(self):
+        for path in self._checkpoint_paths():
+            try:
+                state = torch.load(path, map_location=DEVICE)
+                self.brain.load_state_dict(state["brain"])
+                self._deserialize_ltm(state.get("ltm", {}))
+                cid = state.get("current_id", None)
+                self.current = self.ltm.neurons.get(cid, None)
+                print(f"[Ringmaster] LOADED: {path}")
+                return
+            except Exception as e:
+                print(f"[Ringmaster] FAILED {path}: {e}")
+                continue
+        print("[Ringmaster] NO VALID CHECKPOINTS, starting fresh.")
+
+    def _serialize_ltm(self):
+        data = {
+            "neurons": [
+                {
+                    "id": n.id,
+                    "sight": n.sight,
+                    "sound": n.sound,
+                    "emotions": n.emotions.__dict__,
+                    "body_move": n.body_move,
+                    "arm_move": n.arm_move,
+                    "timestamp": n.timestamp,
+                    "action": n.action,
+                    "links": {
+                        k: float(v) for k, v in n.links.items()
+                    }
+                }
+                for n in self.ltm.neurons.values()
+            ]
+        }
+        return data
+
+    def _deserialize_ltm(self, data):
+        self.ltm.neurons.clear()
+        neurons = data.get("neurons", [])
+        for nd in neurons:
+            e = EmotionState(**nd["emotions"])
+            n = MemoryNeuron(
+                id=nd["id"],
+                sight=nd["sight"],
+                sound=nd["sound"],
+                emotions=e,
+                body_move=nd["body_move"],
+                arm_move=nd["arm_move"],
+                timestamp=nd["timestamp"],
+                action=nd.get("action", "idle"),
+                links=nd.get("links", {})
+            )
+            self.ltm.neurons[n.id] = n
+
+    # ---- EMOTION + DECISION LOGIC ----
+
+    def blend(self, a: EmotionState, b: EmotionState, t=0.3):
+        return EmotionState(
+            joy=a.joy * (1 - t) + b.joy * t,
+            anxiety=a.anxiety * (1 - t) + b.anxiety * t,
+            curiosity=a.curiosity * (1 - t) + b.curiosity * t,
+            affection=a.affection * (1 - t) + b.affection * t
+        )
+
+    def decay(self):
+        if not self.current:
+            return
+        age = time.time() - self.current.timestamp
+        factor = math.exp(-age / 30.0)
+        e = self.current.emotions
+        e.joy *= factor
+        e.anxiety *= factor
+        e.curiosity *= factor
+        e.affection *= factor
+
+    def bias_actions(self, e: EmotionState, probs: torch.Tensor):
+        probs = probs.clone()
+        if e.joy > 0.5:
+            for name in ["spin_fast", "jump_excited", "wave_both_hands", "gesture_wide"]:
+                if name in ACTIONS:
+                    probs[0, ACTIONS.index(name)] += 0.25
+        if e.anxiety > 0.5:
+            for name in ["step_back", "clutch_chest", "idle_shift_weight", "flinch"]:
+                if name in ACTIONS:
+                    probs[0, ACTIONS.index(name)] += 0.25
+        probs = F.softmax(probs, dim=-1)
+        return probs
+
+    def decide_index(self, probs: torch.Tensor) -> int:
+        with torch.no_grad():
+            return torch.multinomial(probs[0], 1).item()
+
+    def build_world_command(self, world_idx: int):
+        op_type = WORLD_OPS[world_idx]
+        if op_type == "NO_OP":
+            return {"type": "NO_OP"}
+
+        if op_type == "CREATE_PROP":
+            prop = random.choice(PROP_TEMPLATES)
+            return {
+                "type": "CREATE_PROP",
+                "template": prop,
+                "position": [
+                    round(random.uniform(-3.0, 3.0), 2),
+                    0.0,
+                    round(random.uniform(-3.0, 3.0), 2)
+                ],
+                "scale": [
+                    round(random.uniform(0.6, 1.4), 2),
+                    round(random.uniform(0.6, 1.4), 2),
+                    round(random.uniform(0.6, 1.4), 2)
+                ]
+            }
+
+        if op_type == "MOVE_PROP":
+            return {
+                "type": "MOVE_PROP",
+                "target_id": "auto",
+                "delta": [
+                    round(random.uniform(-1.0, 1.0), 2),
+                    0.0,
+                    round(random.uniform(-1.0, 1.0), 2)
+                ]
+            }
+
+        if op_type == "RESIZE_PROP":
+            return {
+                "type": "RESIZE_PROP",
+                "target_id": "auto",
+                "scale_factor": round(random.uniform(0.7, 1.3), 2)
+            }
+
+        if op_type == "CHANGE_TEXTURE":
+            tex = random.choice(TEXTURE_TAGS)
+            return {
+                "type": "CHANGE_TEXTURE",
+                "target_id": "auto",
+                "material_tag": tex
+            }
+
+        return {"type": "NO_OP"}
+
+    def build_adventure_blueprint(self, adv_idx: int) -> Dict:
+        adv_type = ADVENTURE_TYPES[adv_idx]
+        if adv_type == "NO_ADVENTURE":
+            return {"id": None, "type": "NO_ADVENTURE"}
+
+        if self.current_adventure_id is None or random.random() < 0.1:
+            self.current_adventure_id = f"adv_{int(time.time())}_{random.randint(1000,9999)}"
+
+        base = {
+            "id": self.current_adventure_id,
+            "type": adv_type,
+            "time_limit": random.choice([0, 300, 600]),
+            "reward_style": random.choice(["feast", "light_show", "quiet_room"])
+        }
+
+        if adv_type == "GLOINK_HUNT":
+            base["description"] = "Collect scattered creatures before they multiply."
+            base["objectives"] = [{"type": "collect_n", "target": "gloink", "count": 20}]
+            base["environment"] =
+
